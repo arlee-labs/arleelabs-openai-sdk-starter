@@ -1,547 +1,538 @@
 #!/usr/bin/env python3
-"""Offline verifier and stdlib CLI for Arlee Labs OpenAI-compatible API clients.
+"""Zero-dependency Python 3.10+ starter & verifier for the Arlee Labs HTTP API.
 
-Validates:
-1. ARLEE_API_KEY hygiene (non-empty, single-line, rejects hardcoded secret patterns in config).
-2. Canonical https://api.arleelabs.com/v1 URL normalization and endpoint resolution:
-   - GET  https://api.arleelabs.com/v1/models
-   - POST https://api.arleelabs.com/v1/chat/completions
-   - POST https://api.arleelabs.com/v1/responses
-   - GET  https://api.arleelabs.com/api/client/balance
-3. Exact Decimal USD cost calculations for gpt-6.1-sol, gemini-3.8-flash,
-   claude-sonnet-5-5, claude-opus-5-5, and eleven_v4.
-4. HTTP 429 Retry-After parsing (delta-seconds and RFC 9110 HTTP-date) and
-   capped exponential backoff with deterministic offline mocked request checks.
+Defaults to --dry-run (0 network calls). Validates:
+- Base URL normalization (https://api.arleelabs.com/v1)
+- Idempotency-Key formatting (UUIDv4 and OpenAPI pattern ^[A-Za-z0-9_.:-]{1,128}$)
+- Request payloads for /v1/chat/completions and /v1/images/generations
+- Response parsers for /v1/plans, /v1/models, /v1/usage
+- HTTP 429 limit_exceeded / concurrency_limit handling (Retry-After + resets_at)
+- Creator / Pro / Business hourly quota & monthly video credit planning
 """
+
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_HALF_UP
-from email.utils import parsedate_to_datetime
-import io
 import json
+import math
+import os
 import re
 import sys
 from typing import Any
-import urllib.error
-from urllib.parse import urlsplit
-import urllib.request
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+import uuid
 
-CANONICAL_API_ORIGIN = "https://api.arleelabs.com"
-CANONICAL_OPENAI_BASE_URL = f"{CANONICAL_API_ORIGIN}/v1"
+DEFAULT_BASE_URL = "https://api.arleelabs.com/v1"
+IDEMPOTENCY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
-ENDPOINT_PATHS: dict[str, tuple[str, str]] = {
-    "models": ("GET", "/v1/models"),
-    "chat_completions": ("POST", "/v1/chat/completions"),
-    "responses": ("POST", "/v1/responses"),
-    "balance": ("GET", "/api/client/balance"),
-}
-
-TEXT_RATES_PER_1M_USD: dict[str, tuple[Decimal, Decimal]] = {
-    "gpt-6.1-sol": (Decimal("0.60"), Decimal("3.00")),
-    "gemini-3.8-flash": (Decimal("0.225"), Decimal("1.125")),
-    "claude-sonnet-5-5": (Decimal("0.60"), Decimal("3.00")),
-    "claude-opus-5-5": (Decimal("1.20"), Decimal("6.00")),
-}
-
-TTS_RATES_PER_1K_CHARS_USD: dict[str, Decimal] = {
-    "eleven_v4": Decimal("0.03"),
-}
-
-_SK_PREFIX = "s" + "k-"
-_JWT_PREFIX = "ey" + "J"
-_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(rf"\b{re.escape(_SK_PREFIX)}[A-Za-z0-9_-]{{8,}}"),
-    re.compile(rf"\b{re.escape(_JWT_PREFIX)}[A-Za-z0-9_-]{{10,}}\.[A-Za-z0-9_-]{{10,}}"),
-)
-_CONTROL_OR_SPACE_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+TRIAL = {"days": 3, "price_usd": 5}
+BETA_SEATS_TOTAL = 10
 
 
 @dataclass(frozen=True)
-class ResolvedEndpoints:
-    base_url: str
-    models_url: str
-    chat_completions_url: str
-    responses_url: str
-    balance_url: str
-
-    def to_dict(self) -> dict[str, str]:
-        return {
-            "base_url": self.base_url,
-            "models": self.models_url,
-            "chat_completions": self.chat_completions_url,
-            "responses": self.responses_url,
-            "balance": self.balance_url,
-        }
+class PlanSpec:
+    id: str
+    name: str
+    beta_price_usd: int
+    regular_price_usd: int
+    images_per_hour: int
+    voice_chars_per_hour: int
+    text_tokens_per_hour: int
+    video_credits_per_month: int
+    elevenlabs_chars_per_month: int
+    gemini_tts_chars_per_day: int
+    parallel_jobs: int
 
 
-def contains_hardcoded_secret(value: str) -> bool:
-    """Return True if value matches a live API key or JWT token pattern."""
-    text = value.strip()
-    if not text:
-        return False
-    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
+PLANS: dict[str, PlanSpec] = {
+    "creator": PlanSpec(
+        id="creator",
+        name="Creator",
+        beta_price_usd=39,
+        regular_price_usd=79,
+        images_per_hour=125,
+        voice_chars_per_hour=200_000,
+        text_tokens_per_hour=200_000,
+        video_credits_per_month=60,
+        elevenlabs_chars_per_month=1_500_000,
+        gemini_tts_chars_per_day=500_000,
+        parallel_jobs=5,
+    ),
+    "pro": PlanSpec(
+        id="pro",
+        name="Pro",
+        beta_price_usd=119,
+        regular_price_usd=239,
+        images_per_hour=500,
+        voice_chars_per_hour=500_000,
+        text_tokens_per_hour=500_000,
+        video_credits_per_month=150,
+        elevenlabs_chars_per_month=3_500_000,
+        gemini_tts_chars_per_day=1_000_000,
+        parallel_jobs=15,
+    ),
+    "business": PlanSpec(
+        id="business",
+        name="Business",
+        beta_price_usd=199,
+        regular_price_usd=399,
+        images_per_hour=1_000,
+        voice_chars_per_hour=1_000_000,
+        text_tokens_per_hour=2_000_000,
+        video_credits_per_month=600,
+        elevenlabs_chars_per_month=7_000_000,
+        gemini_tts_chars_per_day=2_000_000,
+        parallel_jobs=25,
+    ),
+}
+
+LIVE_MODELS: dict[str, tuple[str, ...]] = {
+    "image": (
+        "nano-banana-3",
+        "nano-banana-2.1",
+        "nano-banana-pro",
+        "nano-banana-2-lite",
+        "chatgpt-image-2.6-fast",
+        "chatgpt-image-2.6-thinking",
+    ),
+    "speech": (
+        "eleven_v4",
+        "eleven_v4_turbo",
+        "gemini-3.8-flash-tts",
+    ),
+    "text": (
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+        "gpt-6.1-terra",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    ),
+    "video": (
+        "gemini-omni-1.2-flash",
+        "veo-3.1-lite",
+    ),
+}
+
+ALL_MODEL_IDS: set[str] = {m for group in LIVE_MODELS.values() for m in group}
 
 
-def validate_arlee_api_key(
-    raw_key: str,
-    *,
-    allow_live_runtime_secret: bool = True,
-) -> str:
-    """Validate ARLEE_API_KEY syntax and optional committed-config secret hygiene."""
-    if not isinstance(raw_key, str) or not raw_key.strip():
-        raise ValueError("ARLEE_API_KEY must be a non-empty string.")
-    if any(ch in raw_key for ch in ("\r", "\n", "\x00")):
-        raise ValueError("ARLEE_API_KEY must not contain control or newline characters.")
-    cleaned = raw_key.strip()
-    if not allow_live_runtime_secret and contains_hardcoded_secret(cleaned):
-        raise ValueError("ARLEE_API_KEY must not be hardcoded in committed configuration files.")
-    return cleaned
+def normalize_base_url(url: str = DEFAULT_BASE_URL) -> str:
+    """Normalize an Arlee Labs OpenAI-compatible base URL to https://host/v1."""
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Expected an https base URL, got: {url!r}")
+    path = parsed.path.rstrip("/")
+    if path == "":
+        path = "/v1"
+    elif path != "/v1":
+        raise ValueError(f"Unexpected base URL path {path!r}; expected '' or '/v1'")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
-def validate_openai_base_url(raw_url: str) -> ResolvedEndpoints:
-    """Validate an Arlee Labs OpenAI-compatible base URL and resolve canonical endpoints."""
-    if not isinstance(raw_url, str) or not raw_url.strip():
-        raise ValueError("Base URL must be a non-empty HTTPS URL.")
-    if _CONTROL_OR_SPACE_RE.search(raw_url):
-        raise ValueError("Base URL must not contain whitespace or control characters.")
+def endpoint_url(path: str, base_url: str = DEFAULT_BASE_URL) -> str:
+    """Build a full endpoint URL without duplicating /v1."""
+    root = normalize_base_url(base_url)
+    rel = path.strip()
+    if rel.startswith("/v1/"):
+        rel = rel[3:]
+    if not rel.startswith("/"):
+        rel = f"/{rel}"
+    return f"{root}{rel}"
 
-    cleaned = raw_url.rstrip("/")
-    parsed = urlsplit(cleaned)
-    if parsed.scheme != "https":
-        raise ValueError("Arlee Labs API base URL must use https://.")
-    if parsed.netloc != "api.arleelabs.com":
-        raise ValueError("Arlee Labs API host must be api.arleelabs.com.")
-    if parsed.query or parsed.fragment:
-        raise ValueError("Base URL must not contain query parameters or fragments.")
-    if parsed.path != "/v1":
+
+def generate_idempotency_key() -> str:
+    """Generate a UUIDv4 Idempotency-Key accepted by Arlee Labs."""
+    return str(uuid.uuid4())
+
+
+def validate_idempotency_key(key: str) -> str:
+    """Validate an Idempotency-Key against the OpenAPI regex ^[A-Za-z0-9_.:-]{1,128}$."""
+    if not IDEMPOTENCY_PATTERN.match(key):
         raise ValueError(
-            f"OpenAI-compatible base URL must end with '/v1' (expected '{CANONICAL_OPENAI_BASE_URL}', got '{raw_url}')."
+            "Idempotency-Key must be 1..128 chars from A-Z, a-z, 0-9, '_', '.', ':', '-'"
         )
-
-    return ResolvedEndpoints(
-        base_url=CANONICAL_OPENAI_BASE_URL,
-        models_url=f"{CANONICAL_API_ORIGIN}{ENDPOINT_PATHS['models'][1]}",
-        chat_completions_url=f"{CANONICAL_API_ORIGIN}{ENDPOINT_PATHS['chat_completions'][1]}",
-        responses_url=f"{CANONICAL_API_ORIGIN}{ENDPOINT_PATHS['responses'][1]}",
-        balance_url=f"{CANONICAL_API_ORIGIN}{ENDPOINT_PATHS['balance'][1]}",
-    )
+    return key
 
 
-def estimate_text_cost_usd(
+def build_auth_headers(
+    api_key: str | None = None,
+    idempotency_key: str | None = None,
+    content_type: str | None = "application/json",
+) -> dict[str, str]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    if api_key is not None:
+        token = api_key.strip()
+        if not token:
+            raise ValueError("API key cannot be blank")
+        headers["Authorization"] = f"Bearer {token}"
+    if idempotency_key is not None:
+        headers["Idempotency-Key"] = validate_idempotency_key(idempotency_key)
+    return headers
+
+
+def build_chat_completion_payload(
     model: str,
-    input_tokens: int,
-    output_tokens: int,
-) -> Decimal:
-    """Calculate exact USD cost for text models at published Arlee Labs rates."""
-    if model not in TEXT_RATES_PER_1M_USD:
-        supported = ", ".join(sorted(TEXT_RATES_PER_1M_USD))
-        raise KeyError(f"Unsupported text model '{model}'. Supported: {supported}.")
-    if isinstance(input_tokens, bool) or isinstance(output_tokens, bool):
-        raise ValueError("Token counts must be integers.")
-    if input_tokens < 0 or output_tokens < 0:
-        raise ValueError("Token counts must be non-negative integers.")
-
-    in_rate, out_rate = TEXT_RATES_PER_1M_USD[model]
-    million = Decimal("1000000")
-    total = (Decimal(input_tokens) * in_rate / million) + (Decimal(output_tokens) * out_rate / million)
-    return total.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-
-
-def estimate_tts_cost_usd(model: str, characters: int) -> Decimal:
-    """Calculate exact USD cost for TTS synthesis at published Arlee Labs rates."""
-    if model not in TTS_RATES_PER_1K_CHARS_USD:
-        supported = ", ".join(sorted(TTS_RATES_PER_1K_CHARS_USD))
-        raise KeyError(f"Unsupported TTS model '{model}'. Supported: {supported}.")
-    if isinstance(characters, bool) or not isinstance(characters, int) or characters < 0:
-        raise ValueError("Character count must be a non-negative integer.")
-
-    rate = TTS_RATES_PER_1K_CHARS_USD[model]
-    total = Decimal(characters) * rate / Decimal("1000")
-    return total.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
-
-
-def parse_retry_after_seconds(
-    header_value: str | None,
-    now_utc: datetime | None = None,
-) -> float:
-    """Parse HTTP Retry-After header (delta-seconds or RFC 9110 HTTP-date) into non-negative seconds."""
-    if header_value is None:
-        return 0.0
-    cleaned = header_value.strip()
-    if not cleaned:
-        return 0.0
-    if re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
-        return max(0.0, float(cleaned))
-    try:
-        target_dt = parsedate_to_datetime(cleaned)
-    except (TypeError, ValueError):
-        return 0.0
-    if target_dt.tzinfo is None:
-        target_dt = target_dt.replace(tzinfo=timezone.utc)
-    ref_now = now_utc or datetime.now(timezone.utc)
-    return max(0.0, float((target_dt - ref_now).total_seconds()))
-
-
-def compute_429_backoff_seconds(
-    attempt: int,
-    retry_after_header: str | None = None,
+    messages: list[dict[str, str]],
     *,
-    base_delay_seconds: float = 1.0,
-    max_delay_seconds: float = 30.0,
-    now_utc: datetime | None = None,
-) -> float:
-    """Compute bounded wait seconds for HTTP 429, honoring Retry-After when present."""
-    if attempt < 0:
-        raise ValueError("attempt must be non-negative.")
-    parsed_retry = parse_retry_after_seconds(retry_after_header, now_utc)
-    if parsed_retry > 0.0:
-        return min(max_delay_seconds, parsed_retry)
-    return min(max_delay_seconds, base_delay_seconds * (2**attempt))
-
-
-def build_chat_completions_payload(model: str, prompt: str, *, stream: bool = False) -> dict[str, Any]:
-    """Build a validated POST /v1/chat/completions payload."""
-    if not isinstance(model, str) or not model.strip():
-        raise ValueError("model must be a non-empty string.")
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError("prompt must be a non-empty string.")
-    return {
-        "model": model.strip(),
-        "messages": [{"role": "user", "content": prompt.strip()}],
-        "stream": bool(stream),
+    stream: bool = False,
+    max_tokens: int | None = None,
+) -> dict[str, Any]:
+    if model not in LIVE_MODELS["text"]:
+        raise ValueError(f"Unsupported text model: {model!r}")
+    if not messages:
+        raise ValueError("messages must contain at least one message")
+    for msg in messages:
+        if msg.get("role") not in {"system", "user", "assistant"}:
+            raise ValueError(f"Unsupported message role: {msg.get('role')!r}")
+        if not isinstance(msg.get("content"), str) or not msg["content"].strip():
+            raise ValueError("Each message must include non-empty string content")
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": stream,
     }
+    if max_tokens is not None:
+        if max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        payload["max_tokens"] = max_tokens
+    return payload
 
 
-def build_responses_payload(model: str, prompt: str) -> dict[str, Any]:
-    """Build a validated POST /v1/responses payload."""
-    if not isinstance(model, str) or not model.strip():
-        raise ValueError("model must be a non-empty string.")
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError("prompt must be a non-empty string.")
-    return {
-        "model": model.strip(),
-        "input": prompt.strip(),
-    }
-
-
-def execute_json_request_with_429_retry(
+def build_image_generation_payload(
+    model: str,
+    prompt: str,
     *,
-    method: str,
-    url: str,
-    api_key: str,
-    payload: dict[str, Any] | None = None,
-    max_429_retries: int = 3,
-    opener: Callable[[urllib.request.Request, float], Any] | None = None,
-    sleep_fn: Callable[[float], None] | None = None,
-    now_utc_fn: Callable[[], datetime] | None = None,
-    timeout_seconds: float = 30.0,
-) -> tuple[int, dict[str, Any], int]:
-    """Execute a JSON HTTPS request with deterministic HTTP 429 Retry-After handling."""
-    cleaned_key = validate_arlee_api_key(api_key, allow_live_runtime_secret=True)
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.netloc != "api.arleelabs.com":
-        raise ValueError("Requests must target https://api.arleelabs.com.")
+    size: str | None = None,
+) -> dict[str, Any]:
+    if model not in LIVE_MODELS["image"]:
+        raise ValueError(f"Unsupported image model: {model!r}")
+    if not prompt.strip():
+        raise ValueError("prompt cannot be blank")
+    payload: dict[str, Any] = {"model": model, "prompt": prompt.strip()}
+    if size is not None:
+        payload["size"] = size
+    return payload
 
-    headers = {
-        "Authorization": f"Bearer {cleaned_key}",
-        "Accept": "application/json",
-    }
-    body_bytes: bytes | None = None
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-        body_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
-    retries_429 = 0
-    for attempt in range(max_429_retries + 1):
-        req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+def parse_iso_utc(value: str) -> datetime:
+    normalized = value.replace("Z", "+00:00")
+    dt = datetime.fromisoformat(normalized)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_rate_limit_429(
+    headers: dict[str, str],
+    body: dict[str, Any],
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Parse an Arlee Labs HTTP 429 response (Retry-After header + resets_at + limit)."""
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    retry_after_raw = lower_headers.get("retry-after")
+    retry_after_seconds: int | None = None
+    if retry_after_raw is not None:
         try:
-            response = (
-                opener(req, timeout_seconds)
-                if opener is not None
-                else urllib.request.urlopen(req, timeout=timeout_seconds)
-            )
-            with response:
-                status = int(getattr(response, "status", 200))
-                raw = response.read()
-            decoded = json.loads(raw.decode("utf-8"))
-            if not isinstance(decoded, dict):
-                raise RuntimeError("API returned a non-object JSON payload.")
-            return status, decoded, retries_429
-        except urllib.error.HTTPError as exc:
-            try:
-                status_code = exc.code
-                retry_header = exc.headers.get("Retry-After") if exc.headers else None
-            finally:
-                exc.close()
-            if status_code == 429 and attempt < max_429_retries:
-                retries_429 += 1
-                now_utc = now_utc_fn() if now_utc_fn else datetime.now(timezone.utc)
-                wait_seconds = compute_429_backoff_seconds(attempt, retry_header, now_utc=now_utc)
-                if sleep_fn is not None:
-                    sleep_fn(wait_seconds)
-                continue
-            raise RuntimeError(f"Arlee Labs API request failed with HTTP {status_code}.") from None
+            parsed = int(retry_after_raw.strip())
+            if parsed >= 0:
+                retry_after_seconds = parsed
+        except ValueError:
+            retry_after_seconds = None
 
-    raise RuntimeError("Exhausted HTTP 429 retry budget.")
+    err = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(err, dict):
+        raise ValueError("Expected JSON object with top-level 'error' object")
 
+    code = err.get("code", "unknown")
+    resets_at_raw = err.get("resets_at")
+    resets_at_dt = parse_iso_utc(resets_at_raw) if isinstance(resets_at_raw, str) else None
 
-class _SyntheticResponse(io.BytesIO):
-    def __init__(self, body: dict[str, Any], status: int = 200) -> None:
-        super().__init__(json.dumps(body).encode("utf-8"))
-        self.status = status
+    if retry_after_seconds is None and resets_at_dt is not None:
+        ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        retry_after_seconds = max(1, math.ceil((resets_at_dt - ref_now).total_seconds()))
 
-
-def run_offline_self_check() -> dict[str, Any]:
-    """Run deterministic offline validation with 0 real network calls."""
-    # 1. Validate canonical base URL and resolved endpoints
-    endpoints = validate_openai_base_url("https://api.arleelabs.com/v1/")
-    assert endpoints.models_url == "https://api.arleelabs.com/v1/models"
-    assert endpoints.chat_completions_url == "https://api.arleelabs.com/v1/chat/completions"
-    assert endpoints.responses_url == "https://api.arleelabs.com/v1/responses"
-    assert endpoints.balance_url == "https://api.arleelabs.com/api/client/balance"
-
-    # Reject missing /v1 and wrong host
-    rejected_missing_v1 = False
-    try:
-        validate_openai_base_url("https://api.arleelabs.com")
-    except ValueError:
-        rejected_missing_v1 = True
-    assert rejected_missing_v1
-
-    rejected_wrong_host = False
-    try:
-        validate_openai_base_url("https://example.invalid/v1")
-    except ValueError:
-        rejected_wrong_host = True
-    assert rejected_wrong_host
-
-    # 2. ARLEE_API_KEY hygiene checks
-    assert validate_arlee_api_key("${ARLEE_API_KEY}", allow_live_runtime_secret=False) == "${ARLEE_API_KEY}"
-    rejected_hardcoded_secret = False
-    try:
-        validate_arlee_api_key(
-            _SK_PREFIX + "synthetic_demo_0123456789",
-            allow_live_runtime_secret=False,
-        )
-    except ValueError:
-        rejected_hardcoded_secret = True
-    assert rejected_hardcoded_secret
-
-    rejected_crlf_key = False
-    try:
-        validate_arlee_api_key("demo-token\r\nX-Injected: 1")
-    except ValueError:
-        rejected_crlf_key = True
-    assert rejected_crlf_key
-
-    # 3. Exact Decimal cost verification
-    gpt_cost = estimate_text_cost_usd("gpt-6.1-sol", 1_000_000, 1_000_000)
-    gemini_cost = estimate_text_cost_usd("gemini-3.8-flash", 1_000_000, 1_000_000)
-    sonnet_cost = estimate_text_cost_usd("claude-sonnet-5-5", 1_000_000, 1_000_000)
-    opus_cost = estimate_text_cost_usd("claude-opus-5-5", 1_000_000, 1_000_000)
-    tts_cost = estimate_tts_cost_usd("eleven_v4", 1_000)
-    assert gpt_cost == Decimal("3.6000")
-    assert gemini_cost == Decimal("1.3500")
-    assert sonnet_cost == Decimal("3.6000")
-    assert opus_cost == Decimal("7.2000")
-    assert tts_cost == Decimal("0.0300")
-
-    # 4. Retry-After parsing and mocked 429 -> 200 recovery
-    fixed_now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
-    assert parse_retry_after_seconds("12", fixed_now) == 12.0
-    assert parse_retry_after_seconds("Thu, 10 Dec 2026 12:00:25 GMT", fixed_now) == 25.0
-    assert compute_429_backoff_seconds(0, None) == 1.0
-    assert compute_429_backoff_seconds(2, None) == 4.0
-
-    recorded_sleeps: list[float] = []
-    call_count = [0]
-
-    def fake_opener(req: urllib.request.Request, timeout: float = 30.0) -> Any:
-        call_count[0] += 1
-        if call_count[0] == 1:
-            raise urllib.error.HTTPError(
-                req.full_url,
-                429,
-                "Too Many Requests",
-                {"Retry-After": "2"},
-                io.BytesIO(b'{"error":{"message":"Rate limited"}}'),
-            )
-        if req.full_url == endpoints.models_url:
-            return _SyntheticResponse({"object": "list", "data": [{"id": "gpt-6.1-sol"}]})
-        if req.full_url == endpoints.balance_url:
-            return _SyntheticResponse({"balance": "25.00", "currency": "USD"})
-        if req.full_url == endpoints.responses_url:
-            return _SyntheticResponse({"id": "resp_001", "model": "gpt-6.1-sol", "output_text": "ok"})
-        return _SyntheticResponse(
-            {
-                "id": "chatcmpl_001",
-                "model": "gpt-6.1-sol",
-                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-            }
-        )
-
-    status_chat, chat_body, retries_chat = execute_json_request_with_429_retry(
-        method="POST",
-        url=endpoints.chat_completions_url,
-        api_key="demo-offline-key",
-        payload=build_chat_completions_payload("gpt-6.1-sol", "Ping"),
-        opener=fake_opener,
-        sleep_fn=recorded_sleeps.append,
-        now_utc_fn=lambda: fixed_now,
-    )
-    assert status_chat == 200
-    assert chat_body["model"] == "gpt-6.1-sol"
-    assert retries_chat == 1
-    assert recorded_sleeps == [2.0]
-
-    status_resp, resp_body, _ = execute_json_request_with_429_retry(
-        method="POST",
-        url=endpoints.responses_url,
-        api_key="demo-offline-key",
-        payload=build_responses_payload("gpt-6.1-sol", "Ping"),
-        opener=fake_opener,
-        sleep_fn=recorded_sleeps.append,
-    )
-    assert status_resp == 200
-    assert resp_body["output_text"] == "ok"
-
-    status_models, models_body, _ = execute_json_request_with_429_retry(
-        method="GET",
-        url=endpoints.models_url,
-        api_key="demo-offline-key",
-        opener=fake_opener,
-    )
-    assert status_models == 200
-    assert models_body["data"][0]["id"] == "gpt-6.1-sol"
-
-    status_bal, bal_body, _ = execute_json_request_with_429_retry(
-        method="GET",
-        url=endpoints.balance_url,
-        api_key="demo-offline-key",
-        opener=fake_opener,
-    )
-    assert status_bal == 200
-    assert bal_body["currency"] == "USD"
-
+    limit_obj = err.get("limit") if isinstance(err.get("limit"), dict) else {}
     return {
-        "ok": True,
-        "endpoints": endpoints.to_dict(),
-        "rejected_missing_v1": rejected_missing_v1,
-        "rejected_hardcoded_secret": rejected_hardcoded_secret,
-        "rates_1m_in_1m_out_usd": {
-            "gpt_6_1_sol": str(gpt_cost),
-            "gemini_3_8_flash": str(gemini_cost),
-            "claude_sonnet_5_5": str(sonnet_cost),
-            "claude_opus_5_5": str(opus_cost),
-        },
-        "eleven_v4_1k_chars_usd": str(tts_cost),
-        "retry_after_verified": True,
-        "network_calls": 0,
+        "code": code,
+        "message": err.get("message"),
+        "retry_after_seconds": retry_after_seconds,
+        "resets_at": resets_at_dt.isoformat().replace("+00:00", "Z") if resets_at_dt else None,
+        "kind": limit_obj.get("kind"),
+        "per": limit_obj.get("per"),
+        "used": limit_obj.get("used"),
+        "limit": limit_obj.get("limit"),
+        "plan": limit_obj.get("plan"),
+        "next_plan": limit_obj.get("next_plan"),
+        "plans_url": limit_obj.get("plans_url"),
     }
 
 
-def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Offline verifier and dry-run CLI for Arlee Labs OpenAI-compatible clients."
+def validate_plans_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate shape of GET /v1/plans."""
+    if not isinstance(payload, dict):
+        raise ValueError("Plans payload must be a JSON object")
+    plans = payload.get("plans")
+    models = payload.get("models")
+    beta = payload.get("beta")
+    if not isinstance(plans, list) or not plans:
+        raise ValueError("Plans payload must include non-empty 'plans' list")
+    if not isinstance(models, list) or not models:
+        raise ValueError("Plans payload must include non-empty 'models' list")
+    if not isinstance(beta, dict) or "seats_total" not in beta or "seats_left" not in beta:
+        raise ValueError("Plans payload must include 'beta' seat counts")
+    return {
+        "plan_ids": [p["id"] for p in plans if isinstance(p, dict) and "id" in p],
+        "model_count": len(models),
+        "beta_seats_left": beta["seats_left"],
+        "beta_seats_total": beta["seats_total"],
+    }
+
+
+def validate_models_response(payload: dict[str, Any]) -> dict[str, int]:
+    """Validate shape of GET /v1/models and count models by kind."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list) or not data:
+        raise ValueError("Models response must include a non-empty 'data' array")
+    counts: dict[str, int] = {}
+    for item in data:
+        if not isinstance(item, dict) or not item.get("id") or not item.get("kind"):
+            raise ValueError(f"Invalid model entry: {item!r}")
+        kind = str(item["kind"])
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def validate_usage_response(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate shape of GET /v1/usage."""
+    if not isinstance(payload, dict):
+        raise ValueError("Usage response must be a JSON object")
+    for field in ("plan", "resetsAt", "limits"):
+        if field not in payload:
+            raise ValueError(f"Usage response missing required field {field!r}")
+    resets_at = parse_iso_utc(str(payload["resetsAt"]))
+    limits = payload["limits"]
+    if not isinstance(limits, dict):
+        raise ValueError("Usage 'limits' must be an object")
+    remaining: dict[str, float] = {}
+    for kind, entry in limits.items():
+        if isinstance(entry, dict) and "used" in entry and "limit" in entry:
+            remaining[kind] = max(0, entry["limit"] - entry["used"])
+    return {
+        "plan": payload["plan"],
+        "resets_at": resets_at.isoformat().replace("+00:00", "Z"),
+        "remaining": remaining,
+    }
+
+
+def plan_hourly_workload(
+    plan_id: str,
+    *,
+    images: int = 0,
+    voice_chars: int = 0,
+    text_tokens: int = 0,
+    videos: int = 0,
+    voice_provider: str = "elevenlabs",
+) -> dict[str, Any]:
+    """Estimate hours, concurrency waves, and monthly video coverage for a plan."""
+    key = plan_id.lower()
+    if key not in PLANS:
+        raise ValueError(f"Unknown plan {plan_id!r}; expected one of {sorted(PLANS)}")
+    if min(images, voice_chars, text_tokens, videos) < 0:
+        raise ValueError("Workload counts must be non-negative")
+    if voice_provider not in {"elevenlabs", "gemini_tts"}:
+        raise ValueError("voice_provider must be 'elevenlabs' or 'gemini_tts'")
+
+    spec = PLANS[key]
+    image_hours = math.ceil(images / spec.images_per_hour) if images else 0
+    voice_hours = math.ceil(voice_chars / spec.voice_chars_per_hour) if voice_chars else 0
+    text_hours = math.ceil(text_tokens / spec.text_tokens_per_hour) if text_tokens else 0
+    min_hours_needed = max(image_hours, voice_hours, text_hours)
+
+    fits_video_month = videos <= spec.video_credits_per_month
+    if voice_provider == "elevenlabs":
+        voice_cap_ok = voice_chars <= spec.elevenlabs_chars_per_month
+        voice_cap_detail = f"{spec.elevenlabs_chars_per_month:,} chars/month (ElevenLabs)"
+    else:
+        voice_cap_ok = voice_chars <= spec.gemini_tts_chars_per_day
+        voice_cap_detail = f"{spec.gemini_tts_chars_per_day:,} chars/day (Gemini TTS)"
+
+    recommended_plan = next(
+        (
+            p.id
+            for p in (PLANS["creator"], PLANS["pro"], PLANS["business"])
+            if images <= p.images_per_hour
+            and voice_chars <= p.voice_chars_per_hour
+            and text_tokens <= p.text_tokens_per_hour
+            and videos <= p.video_credits_per_month
+        ),
+        "business",
     )
-    parser.add_argument(
-        "--estimate",
-        action="store_true",
-        help="Estimate USD cost for a text model without network calls.",
+
+    return {
+        "plan": spec.name,
+        "beta_price_usd": spec.beta_price_usd,
+        "regular_price_usd": spec.regular_price_usd,
+        "parallel_jobs_cap": spec.parallel_jobs,
+        "image_hours_needed": image_hours,
+        "voice_hours_needed": voice_hours,
+        "text_hours_needed": text_hours,
+        "minimum_utc_hours": min_hours_needed,
+        "video_credits_used": videos,
+        "video_credits_monthly_cap": spec.video_credits_per_month,
+        "fits_monthly_video_credits": fits_video_month,
+        "voice_service_cap": voice_cap_detail,
+        "fits_voice_service_cap": voice_cap_ok,
+        "single_hour_recommended_plan": recommended_plan,
+    }
+
+
+def _http_get_json(url: str, headers: dict[str, str], timeout: int = 15) -> dict[str, Any]:
+    req = Request(url, headers=headers, method="GET")
+    with urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def run_dry_run(args: argparse.Namespace) -> dict[str, Any]:
+    base = normalize_base_url(args.base_url)
+    idem_key = generate_idempotency_key()
+    validate_idempotency_key(idem_key)
+
+    chat_payload = build_chat_completion_payload(
+        "gemini-4-hydrogen",
+        [{"role": "user", "content": "Return one sentence confirming Arlee Labs API readiness."}],
+        stream=False,
+        max_tokens=128,
     )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Build and validate a request payload and target URL without network calls.",
+    image_payload = build_image_generation_payload(
+        "nano-banana-3",
+        "Minimalist studio product photograph of a matte ceramic coffee cup, daylight",
+        size="1024x1024",
     )
-    parser.add_argument(
-        "--endpoint",
-        choices=("models", "chat_completions", "responses", "balance"),
-        default="chat_completions",
-        help="Endpoint for --dry-run.",
+
+    sample_429 = parse_rate_limit_429(
+        {"Retry-After": "420"},
+        {
+            "error": {
+                "code": "limit_exceeded",
+                "message": "All 125 images for this hour on Creator are used. The limit resets at 2026-12-10 15:00 UTC.",
+                "resets_at": "2026-12-10T15:00:00.000Z",
+                "limit": {
+                    "kind": "image",
+                    "per": "hour",
+                    "limit": 125,
+                    "used": 125,
+                    "plan": "Creator",
+                    "next_plan": {"name": "Pro", "limit": 500},
+                    "plans_url": "https://app.arleelabs.com/client/plans",
+                },
+            }
+        },
     )
-    parser.add_argument(
-        "--model",
-        default="gpt-6.1-sol",
-        help="Model ID for --estimate or --dry-run.",
+
+    sample_usage = validate_usage_response(
+        {
+            "plan": "Creator",
+            "resetsAt": "2026-12-10T15:00:00.000Z",
+            "periodEnd": "2027-01-10T00:00:00.000Z",
+            "limits": {
+                "image": {"used": 25, "limit": 125},
+                "speech": {"used": 10_000, "limit": 200_000},
+                "text": {"used": 50_000, "limit": 200_000},
+                "video": {"used": 4, "limit": 60},
+            },
+        }
     )
-    parser.add_argument(
-        "--prompt",
-        default="Summarize HTTP 429 Retry-After backoff in one sentence.",
-        help="Prompt text for --dry-run.",
+
+    workload = plan_hourly_workload(
+        args.plan,
+        images=args.images,
+        voice_chars=args.voice_chars,
+        text_tokens=args.text_tokens,
+        videos=args.videos,
     )
-    parser.add_argument(
-        "--input-tokens",
-        type=int,
-        default=1_000_000,
-        help="Input token count for --estimate.",
-    )
-    parser.add_argument(
-        "--output-tokens",
-        type=int,
-        default=1_000_000,
-        help="Output token count for --estimate.",
-    )
-    return parser
+
+    return {
+        "mode": "dry-run",
+        "network_calls": 0,
+        "base_url": base,
+        "endpoints": {
+            "plans": endpoint_url("/v1/plans", base),
+            "models": endpoint_url("/v1/models", base),
+            "usage": endpoint_url("/v1/usage", base),
+            "chat_completions": endpoint_url("/v1/chat/completions", base),
+            "images_generations": endpoint_url("/v1/images/generations", base),
+        },
+        "idempotency_key_sample": idem_key,
+        "models_catalog_count": len(ALL_MODEL_IDS),
+        "sample_chat_payload": chat_payload,
+        "sample_image_payload": image_payload,
+        "sample_429_parsed": sample_429,
+        "sample_usage_parsed": sample_usage,
+        "workload_plan": workload,
+        "status": "ok",
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = _build_arg_parser()
+    parser = argparse.ArgumentParser(
+        description="Verify Arlee Labs OpenAI-compatible HTTP API configuration and plan hourly quotas."
+    )
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="Arlee API base URL (default: https://api.arleelabs.com/v1)")
+    parser.add_argument("--plan", default="creator", choices=sorted(PLANS), help="Subscription plan for quota planning")
+    parser.add_argument("--images", type=int, default=125, help="Planned images to generate")
+    parser.add_argument("--voice-chars", type=int, default=100_000, help="Planned voice characters")
+    parser.add_argument("--text-tokens", type=int, default=150_000, help="Planned text tokens")
+    parser.add_argument("--videos", type=int, default=10, help="Planned monthly video credits")
+    parser.add_argument("--dry-run", action="store_true", default=True, help="Offline validation (default, 0 network calls)")
+    parser.add_argument("--live-plans", action="store_true", help="Fetch public GET /v1/plans (no API key needed)")
+    parser.add_argument("--live-account", action="store_true", help="Fetch GET /v1/models and GET /v1/usage using ARLEE_API_KEY")
     args = parser.parse_args(argv)
 
-    if args.estimate:
-        cost = estimate_text_cost_usd(args.model, args.input_tokens, args.output_tokens)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "model": args.model,
-                    "input_tokens": args.input_tokens,
-                    "output_tokens": args.output_tokens,
-                    "estimated_usd": str(cost),
-                    "network_calls": 0,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
+    if args.live_plans:
+        url = endpoint_url("/v1/plans", args.base_url)
+        try:
+            raw = _http_get_json(url, build_auth_headers(content_type=None))
+            summary = validate_plans_response(raw)
+        except (HTTPError, URLError, ValueError) as exc:
+            print(json.dumps({"mode": "live-plans", "url": url, "status": "error", "error": str(exc)}, indent=2))
+            return 1
+        print(json.dumps({"mode": "live-plans", "url": url, "summary": summary, "status": "ok"}, indent=2))
         return 0
 
-    if args.dry_run:
-        endpoints = validate_openai_base_url(CANONICAL_OPENAI_BASE_URL)
-        method, path = ENDPOINT_PATHS[args.endpoint]
-        url = f"{CANONICAL_API_ORIGIN}{path}"
-        payload: dict[str, Any] | None = None
-        if args.endpoint == "chat_completions":
-            payload = build_chat_completions_payload(args.model, args.prompt)
-        elif args.endpoint == "responses":
-            payload = build_responses_payload(args.model, args.prompt)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "dry_run": True,
-                    "method": method,
-                    "url": url,
-                    "base_url": endpoints.base_url,
-                    "auth_header": "Authorization: Bearer ${ARLEE_API_KEY}",
-                    "payload": payload,
-                    "network_calls": 0,
-                },
-                indent=2,
-                sort_keys=True,
-            )
-        )
+    if args.live_account:
+        api_key = os.environ.get("ARLEE_API_KEY", "").strip()
+        if not api_key:
+            print("ARLEE_API_KEY environment variable is required for --live-account", file=sys.stderr)
+            return 2
+        headers = build_auth_headers(api_key=api_key, content_type=None)
+        try:
+            models_raw = _http_get_json(endpoint_url("/v1/models", args.base_url), headers)
+            usage_raw = _http_get_json(endpoint_url("/v1/usage", args.base_url), headers)
+            result = {
+                "mode": "live-account",
+                "models_by_kind": validate_models_response(models_raw),
+                "usage": validate_usage_response(usage_raw),
+                "status": "ok",
+            }
+        except (HTTPError, URLError, ValueError) as exc:
+            print(json.dumps({"mode": "live-account", "status": "error", "error": str(exc)}, indent=2))
+            return 1
+        print(json.dumps(result, indent=2))
         return 0
 
-    summary = run_offline_self_check()
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    report = run_dry_run(args)
+    print(json.dumps(report, indent=2))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
