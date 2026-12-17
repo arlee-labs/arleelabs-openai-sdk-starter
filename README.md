@@ -12,9 +12,15 @@ python3 -B -m unittest discover -s .
 
 [Open the guide](https://arleelabs.com/docs/api-reference?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=quickstart)
 
+## First text response
+
+Run `python3 -B first_chat.py` to inspect the request locally. No package or key is required for this preview.
+
+For one real request, install `python3 -m pip install openai` in a virtual environment and set `ARLEE_API_KEY` through your secret manager. Run `python3 -B first_chat.py --live`. This uses text quota. Expect one blog title in the terminal. On timeout, check usage before repeating the command. Each new run has a fresh idempotency key.
+
 Zero-dependency Python 3.10+ starter, request validator, and hourly-quota planner for the **Arlee Labs** flat-price subscription HTTP API (`https://api.arleelabs.com`).
 
-One Arlee Labs subscription gives you one API key and one set of hourly limits across images, voice, text, and monthly video credits — shared across the Web Studio, HTTP API, and remote MCP server.
+Web Studio, HTTP API and remote MCP share the same subscription. Images, voice and text have hourly limits. Video uses monthly credits.
 
 ## Quick Verification (Offline by Default)
 
