@@ -1,8 +1,26 @@
 # Arlee Labs — OpenAI-Compatible HTTP API Starter
 
+## Try it offline
+
+Run the SDK compatibility and request validation tests.
+
+```sh
+python3 -B -m unittest discover -s .
+```
+
+![Excerpt from the offline run](offline-preview.png)
+
+[Open the guide](https://arleelabs.com/docs/api-reference?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=quickstart)
+
+## First text response
+
+Run `python3 -B first_chat.py` to inspect the request locally. No package or key is required for this preview.
+
+For one real request, install `python3 -m pip install openai` in a virtual environment and set `ARLEE_API_KEY` through your secret manager. Run `python3 -B first_chat.py --live`. This uses text quota. Expect one blog title in the terminal. On timeout, check usage before repeating the command. Each new run has a fresh idempotency key.
+
 Zero-dependency Python 3.10+ starter, request validator, and hourly-quota planner for the **Arlee Labs** flat-price subscription HTTP API (`https://api.arleelabs.com`).
 
-One Arlee Labs subscription gives you one API key and one set of hourly limits across images, voice, text, and monthly video credits — shared across the Web Studio, HTTP API, and remote MCP server.
+Web Studio, HTTP API and remote MCP share the same subscription. Images, voice and text have hourly limits. Video uses monthly credits.
 
 ## Quick Verification (Offline by Default)
 
@@ -86,11 +104,11 @@ Speech service caps per plan: ElevenLabs `1,500,000` / `3,500,000` / `7,000,000`
 
 ## Links
 
-- [Arlee Labs Home](https://arleelabs.com/)
-- [Pricing & Limits](https://arleelabs.com/pricing)
-- [API Reference](https://arleelabs.com/docs/api-reference)
-- [Public OpenAPI 3.1](https://arleelabs.com/api/public/openapi.json)
-- [MCP Guide](https://arleelabs.com/docs/mcp)
-- [FAQ](https://arleelabs.com/faq) · [Contact](https://arleelabs.com/contact)
+- [Arlee Labs Home](https://arleelabs.com/?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
+- [Pricing & Limits](https://arleelabs.com/pricing?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
+- [API Reference](https://arleelabs.com/docs/api-reference?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
+- [Public OpenAPI 3.1](https://arleelabs.com/api/public/openapi.json?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
+- [MCP Guide](https://arleelabs.com/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
+- [FAQ](https://arleelabs.com/faq?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide) · [Contact](https://arleelabs.com/contact?utm_source=github&utm_medium=readme&utm_campaign=arleelabs-openai-sdk-starter&utm_content=guide)
 
 Operated by **Arlee, LLC**, 2810 N Church St, STE 91730, Wilmington, DE 19802, USA (`admin@arleelabs.com`).
